@@ -94,7 +94,7 @@
   </style>
 </head>
 <body>
-  <div class="version">v3</div>
+  <div class="version">v4</div>
   <button type="button" id="newchat">Neu</button>
   <h1>JARVIS</h1>
   <div class="reactor" id="reactor"></div>
@@ -111,6 +111,8 @@
     const reactor = document.getElementById('reactor');
     const newBtn = document.getElementById('newchat');
 
+    const MODEL = 'gemini-3.5-flash-lite';
+
     const BASE_SYSTEM =
       'Du bist Jarvis, der persönliche KI-Assistent und Arbeitspartner von Niko. ' +
       'Du bist ruhig, präzise, klug und kooperativ. Du denkst mit, fragst gezielt nach, wenn etwas unklar ist, ' +
@@ -124,12 +126,16 @@
 
     let history = JSON.parse(localStorage.getItem('jarvis_history') || '[]');
     let facts = JSON.parse(localStorage.getItem('jarvis_facts') || '[]');
+    let summaries = JSON.parse(localStorage.getItem('jarvis_summaries') || '[]');
     let apiKey = localStorage.getItem('jarvis_key');
+    let pendingSummary = null;
 
     function saveState() {
       history = history.slice(-40);
+      summaries = summaries.slice(-30);
       localStorage.setItem('jarvis_history', JSON.stringify(history));
       localStorage.setItem('jarvis_facts', JSON.stringify(facts));
+      localStorage.setItem('jarvis_summaries', JSON.stringify(summaries));
     }
 
     function addMessage(text, who) {
@@ -141,29 +147,54 @@
       return div;
     }
 
+    function pickVoice() {
+      const voices = speechSynthesis.getVoices().filter(v => v.lang && v.lang.toLowerCase().startsWith('de'));
+      if (voices.length === 0) return null;
+      const rank = (v) => {
+        const n = v.name.toLowerCase();
+        if (n.includes('premium')) return 0;
+        if (n.includes('enhanced') || n.includes('erweitert')) return 1;
+        if (n.includes('anna')) return 2;
+        return 3;
+      };
+      voices.sort((a, b) => rank(a) - rank(b));
+      return voices[0];
+    }
+
     function speak(text) {
       if (!('speechSynthesis' in window)) return;
       speechSynthesis.cancel();
       const u = new SpeechSynthesisUtterance(text);
       u.lang = 'de-DE';
+      const v = pickVoice();
+      if (v) u.voice = v;
       speechSynthesis.speak(u);
     }
 
+    if ('speechSynthesis' in window) {
+      speechSynthesis.onvoiceschanged = () => {};
+    }
+
     function systemText() {
-      if (facts.length === 0) return BASE_SYSTEM;
-      return BASE_SYSTEM + '\n\nDas weißt du bereits über Niko:\n- ' + facts.join('\n- ');
+      let s = BASE_SYSTEM;
+      if (facts.length > 0) {
+        s += '\n\nDas weißt du bereits über Niko:\n- ' + facts.join('\n- ');
+      }
+      if (summaries.length > 0) {
+        s += '\n\nZusammenfassungen früherer Chats, die Niko dich hat merken lassen:\n- ' + summaries.join('\n- ');
+      }
+      return s;
     }
 
     async function callGemini(contents, system) {
       const res = await fetch(
-        'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=' + apiKey,
+        'https://generativelanguage.googleapis.com/v1beta/models/' + MODEL + ':generateContent?key=' + apiKey,
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             systemInstruction: { parts: [{ text: system }] },
-            contents: contents,
-            generationConfig: { thinkingConfig: { thinkingLevel: 'minimal' } }
+            contents: contents
           })
         }
       );
@@ -196,6 +227,63 @@
       } catch (e) {}
     }
 
+    function norm(t) {
+      return t.toLowerCase().replace(/[.,!?]/g, '').trim();
+    }
+
+    function isEndCommand(t) {
+      const n = norm(t);
+      return /ende (des|dieses) chats|ende des chatverlaufs|ende dieses chatverlaufs|wir beenden (das|den chat)|chat beenden/.test(n);
+    }
+
+    function isNewChatCommand(t) {
+      const n = norm(t);
+      return /neuer chat|neuen chat|chat leeren/.test(n);
+    }
+
+    function isYes(t) {
+      return /^(ja|jo|jep|yes|klar|gerne|merk|merke|speicher|ok|okay)/.test(norm(t));
+    }
+
+    function isNo(t) {
+      return /^(nein|nee|nö|no|nicht|lass|verwirf)/.test(norm(t));
+    }
+
+    function startNewChat() {
+      history = [];
+      pendingSummary = null;
+      saveState();
+      chat.innerHTML = '';
+      addMessage('Neuer Chat gestartet. Ich erinnere mich weiterhin an das, was du mich hast merken lassen.', 'jarvis');
+    }
+
+    async function endChat() {
+      if (history.length === 0) {
+        const m = 'In diesem Chat gibt es noch nichts zusammenzufassen.';
+        addMessage(m, 'jarvis');
+        speak(m);
+        return;
+      }
+      reactor.classList.add('busy');
+      const bubble = addMessage('...', 'jarvis');
+      try {
+        const transcript = history.map(m => (m.role === 'user' ? 'Niko: ' : 'Jarvis: ') + m.parts[0].text).join('\n');
+        const out = await callGemini(
+          [{ role: 'user', parts: [{ text: 'Fasse dieses Gespräch in zwei bis vier kurzen deutschen Sätzen zusammen. ' +
+            'Halte fest, worum es ging, was beschlossen wurde und was offen ist.\n\n' + transcript }] }],
+          'Du fasst Gespräche sachlich und knapp zusammen.'
+        );
+        pendingSummary = out.trim();
+        const msg = 'Zusammenfassung dieses Chats: ' + pendingSummary + '\n\nSoll ich mir das merken? Antworte mit ja oder nein.';
+        bubble.textContent = msg;
+        speak(msg);
+      } catch (err) {
+        bubble.textContent = 'Fehler: ' + err.message;
+      }
+      reactor.classList.remove('busy');
+      chat.scrollTop = chat.scrollHeight;
+    }
+
     async function askJarvis(text) {
       if (!apiKey) {
         apiKey = prompt('Füge hier deinen Gemini API-Schlüssel ein:');
@@ -203,6 +291,31 @@
         apiKey = apiKey.trim();
         localStorage.setItem('jarvis_key', apiKey);
       }
+
+      // Antwort auf die Frage "Soll ich mir das merken?"
+      if (pendingSummary) {
+        if (isYes(text)) {
+          summaries.push(pendingSummary);
+          pendingSummary = null;
+          saveState();
+          const m = 'Gespeichert. Ich werde mich daran erinnern.';
+          addMessage(m, 'jarvis');
+          speak(m);
+          return;
+        }
+        if (isNo(text)) {
+          pendingSummary = null;
+          const m = 'In Ordnung, ich habe es verworfen.';
+          addMessage(m, 'jarvis');
+          speak(m);
+          return;
+        }
+        pendingSummary = null;
+      }
+
+      if (isEndCommand(text)) { endChat(); return; }
+      if (isNewChatCommand(text)) { startNewChat(); return; }
+
       history.push({ role: 'user', parts: [{ text }] });
       reactor.classList.add('busy');
       const bubble = addMessage('...', 'jarvis');
@@ -230,14 +343,8 @@
       askJarvis(text);
     });
 
-    newBtn.addEventListener('click', () => {
-      history = [];
-      saveState();
-      chat.innerHTML = '';
-      addMessage('Neuer Chat gestartet. Ich erinnere mich weiterhin an das, was du mir gesagt hast.', 'jarvis');
-    });
+    newBtn.addEventListener('click', startNewChat);
 
-    // Gespräch nach dem Öffnen wiederherstellen
     if (history.length === 0) {
       addMessage('Guten Tag, Niko. Wie kann ich helfen?', 'jarvis');
     } else {
