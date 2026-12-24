@@ -173,26 +173,59 @@
       askJarvis(text);
     });
 
-    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+        const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    let rec = null;
+    let listening = false;
+
+    function stopListening() {
+      listening = false;
+      micBtn.classList.remove('on');
+      try { rec && rec.stop(); } catch (e) {}
+    }
+
     if (SR) {
-      const rec = new SR();
-      rec.lang = 'de-DE';
-      rec.onresult = (e) => {
-        const text = e.results[0][0].transcript;
-        addMessage(text, 'user');
-        askJarvis(text);
-      };
-      rec.onend = () => micBtn.classList.remove('on');
       micBtn.addEventListener('click', () => {
+        if (listening) { stopListening(); return; }
         speechSynthesis.cancel();
-        micBtn.classList.add('on');
-        rec.start();
+        rec = new SR();
+        rec.lang = 'de-DE';
+        rec.interimResults = false;
+        rec.maxAlternatives = 1;
+
+        rec.onstart = () => {
+          listening = true;
+          micBtn.classList.add('on');
+        };
+        rec.onresult = (e) => {
+          const text = e.results[0][0].transcript;
+          stopListening();
+          addMessage(text, 'user');
+          askJarvis(text);
+        };
+        rec.onerror = (e) => {
+          stopListening();
+          addMessage('Mikrofon-Fehler: ' + e.error, 'jarvis');
+        };
+        rec.onnomatch = () => {
+          stopListening();
+          addMessage('Ich habe dich nicht verstanden. Versuch es nochmal.', 'jarvis');
+        };
+        rec.onend = () => {
+          listening = false;
+          micBtn.classList.remove('on');
+        };
+
+        try {
+          rec.start();
+        } catch (err) {
+          stopListening();
+          addMessage('Mikrofon konnte nicht starten: ' + err.message, 'jarvis');
+        }
       });
     } else {
       micBtn.style.display = 'none';
     }
-
-    addMessage('Guten Tag, Niko. Alle Systeme laufen. Wie kann ich helfen?', 'jarvis');
+    addMessage('Guten Tag, Sir. Alle Systeme laufen. Wie kann ich helfen?', 'jarvis');
   </script>
 </body>
 </html>
