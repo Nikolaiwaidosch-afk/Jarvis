@@ -31,6 +31,18 @@
       color: #4fd8ff;
       opacity: 0.6;
     }
+    #newchat {
+      position: fixed;
+      top: 10px;
+      left: 14px;
+      padding: 6px 12px;
+      font-size: 12px;
+      background: transparent;
+      border: 1px solid #1d4a6b;
+      color: #4fd8ff;
+      border-radius: 8px;
+      font-weight: 400;
+    }
     .reactor {
       width: 90px; height: 90px;
       margin: 16px 0;
@@ -79,16 +91,15 @@
       font-weight: 600;
       font-size: 16px;
     }
-    #mic.on { background: #ff5d5d; }
   </style>
 </head>
 <body>
-  <div class="version">v2</div>
+  <div class="version">v3</div>
+  <button type="button" id="newchat">Neu</button>
   <h1>JARVIS</h1>
   <div class="reactor" id="reactor"></div>
   <div id="chat"></div>
   <form id="form">
-    <button type="button" id="mic">🎤</button>
     <input id="input" placeholder="Sag etwas zu Jarvis..." autocomplete="off">
     <button type="submit">Senden</button>
   </form>
@@ -98,14 +109,28 @@
     const form = document.getElementById('form');
     const input = document.getElementById('input');
     const reactor = document.getElementById('reactor');
-    const micBtn = document.getElementById('mic');
+    const newBtn = document.getElementById('newchat');
 
-    const SYSTEM = 'Du bist Jarvis, der persönliche KI-Assistent und Partner von Niko. ' +
-      'Du sprichst Deutsch, bist klug, freundlich, direkt und ein bisschen witzig, wie im Iron-Man-Film. ' +
-      'Antworte kurz und klar, so dass man es gut vorlesen kann.';
+    const BASE_SYSTEM =
+      'Du bist Jarvis, der persönliche KI-Assistent und Arbeitspartner von Niko. ' +
+      'Du bist ruhig, präzise, klug und kooperativ. Du denkst mit, fragst gezielt nach, wenn etwas unklar ist, ' +
+      'und gibst klare Einschätzungen mit eigener Meinung, statt nur Optionen aufzuzählen. ' +
+      'Du sprichst Deutsch, höflich und direkt. Deine Antworten sind kurz und sachlich, ' +
+      'ohne Floskeln, ohne Witze, ohne Anspielungen auf Superhelden oder darauf, die Welt zu retten. ' +
+      'Du bist ein Assistent für Nikos Alltag, Lernen, Projekte und Ideen. ' +
+      'Antworte so, dass man es gut vorlesen kann: keine Listen, keine Sternchen, keine Sonderzeichen. ' +
+      'Wenn Niko sagt "merk dir ..." oder wenn er dir eine wichtige dauerhafte Information über sich gibt, ' +
+      'bestätige das kurz.';
 
-    let history = [];
+    let history = JSON.parse(localStorage.getItem('jarvis_history') || '[]');
+    let facts = JSON.parse(localStorage.getItem('jarvis_facts') || '[]');
     let apiKey = localStorage.getItem('jarvis_key');
+
+    function saveState() {
+      history = history.slice(-40);
+      localStorage.setItem('jarvis_history', JSON.stringify(history));
+      localStorage.setItem('jarvis_facts', JSON.stringify(facts));
+    }
 
     function addMessage(text, who) {
       const div = document.createElement('div');
@@ -124,6 +149,53 @@
       speechSynthesis.speak(u);
     }
 
+    function systemText() {
+      if (facts.length === 0) return BASE_SYSTEM;
+      return BASE_SYSTEM + '\n\nDas weißt du bereits über Niko:\n- ' + facts.join('\n- ');
+    }
+
+    async function callGemini(contents, system) {
+      const res = await fetch(
+        'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent?key=' + apiKey,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            systemInstruction: { parts: [{ text: system }] },
+            contents: contents,
+            generationConfig: { thinkingConfig: { thinkingLevel: 'minimal' } }
+          })
+        }
+      );
+      const data = await res.json();
+      if (!res.ok) {
+        const msg = (data.error && data.error.message) || 'Unbekannter Fehler';
+        if (res.status === 400 || res.status === 403) {
+          localStorage.removeItem('jarvis_key');
+          apiKey = null;
+        }
+        throw new Error(msg);
+      }
+      return data.candidates[0].content.parts.map(p => p.text || '').join('');
+    }
+
+    async function extractFact(userText) {
+      if (!/merk dir|merke dir|vergiss nicht|ich heiße|mein name ist|ich mag|ich bin /i.test(userText)) return;
+      try {
+        const out = await callGemini(
+          [{ role: 'user', parts: [{ text: userText }] }],
+          'Extrahiere aus der Nachricht eine einzelne, kurze, dauerhafte Tatsache über den Nutzer ' +
+          'als einen deutschen Satz in dritter Person (zum Beispiel: Niko mag Pizza). ' +
+          'Wenn die Nachricht keine dauerhafte Tatsache über den Nutzer enthält, antworte nur mit dem Wort NICHTS.'
+        );
+        const fact = out.trim();
+        if (fact && fact !== 'NICHTS' && fact.length < 200 && !facts.includes(fact)) {
+          facts.push(fact);
+          saveState();
+        }
+      } catch (e) {}
+    }
+
     async function askJarvis(text) {
       if (!apiKey) {
         apiKey = prompt('Füge hier deinen Gemini API-Schlüssel ein:');
@@ -135,27 +207,12 @@
       reactor.classList.add('busy');
       const bubble = addMessage('...', 'jarvis');
       try {
-        const res = await fetch(
-          'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent?key=' + apiKey,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              systemInstruction: { parts: [{ text: SYSTEM }] },
-              contents: history
-            })
-          }
-        );
-        const data = await res.json();
-        if (!res.ok) {
-          const msg = (data.error && data.error.message) || 'Unbekannter Fehler';
-          if (res.status === 400 || res.status === 403) { localStorage.removeItem('jarvis_key'); apiKey = null; }
-          throw new Error(msg);
-        }
-        const answer = data.candidates[0].content.parts.map(p => p.text).join('');
+        const answer = await callGemini(history, systemText());
         history.push({ role: 'model', parts: [{ text: answer }] });
         bubble.textContent = answer;
+        saveState();
         speak(answer);
+        extractFact(text);
       } catch (err) {
         history.pop();
         bubble.textContent = 'Fehler: ' + err.message;
@@ -173,59 +230,19 @@
       askJarvis(text);
     });
 
-        const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-    let rec = null;
-    let listening = false;
+    newBtn.addEventListener('click', () => {
+      history = [];
+      saveState();
+      chat.innerHTML = '';
+      addMessage('Neuer Chat gestartet. Ich erinnere mich weiterhin an das, was du mir gesagt hast.', 'jarvis');
+    });
 
-    function stopListening() {
-      listening = false;
-      micBtn.classList.remove('on');
-      try { rec && rec.stop(); } catch (e) {}
-    }
-
-    if (SR) {
-      micBtn.addEventListener('click', () => {
-        if (listening) { stopListening(); return; }
-        speechSynthesis.cancel();
-        rec = new SR();
-        rec.lang = 'de-DE';
-        rec.interimResults = false;
-        rec.maxAlternatives = 1;
-
-        rec.onstart = () => {
-          listening = true;
-          micBtn.classList.add('on');
-        };
-        rec.onresult = (e) => {
-          const text = e.results[0][0].transcript;
-          stopListening();
-          addMessage(text, 'user');
-          askJarvis(text);
-        };
-        rec.onerror = (e) => {
-          stopListening();
-          addMessage('Mikrofon-Fehler: ' + e.error, 'jarvis');
-        };
-        rec.onnomatch = () => {
-          stopListening();
-          addMessage('Ich habe dich nicht verstanden. Versuch es nochmal.', 'jarvis');
-        };
-        rec.onend = () => {
-          listening = false;
-          micBtn.classList.remove('on');
-        };
-
-        try {
-          rec.start();
-        } catch (err) {
-          stopListening();
-          addMessage('Mikrofon konnte nicht starten: ' + err.message, 'jarvis');
-        }
-      });
+    // Gespräch nach dem Öffnen wiederherstellen
+    if (history.length === 0) {
+      addMessage('Guten Tag, Niko. Wie kann ich helfen?', 'jarvis');
     } else {
-      micBtn.style.display = 'none';
+      history.forEach(m => addMessage(m.parts[0].text, m.role === 'user' ? 'user' : 'jarvis'));
     }
-    addMessage('Guten Tag, Sir. Alle Systeme laufen. Wie kann ich helfen?', 'jarvis');
   </script>
 </body>
 </html>
